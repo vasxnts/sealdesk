@@ -97,7 +97,7 @@ namespace sealdesk
         bool maps_to_original = false;
     };
 
-    struct Finding
+    struct Finding //suspicious part of the text
     {
         std::string control_id;
         Action action = Action::Block;
@@ -110,7 +110,7 @@ namespace sealdesk
         std::string owasp;
     };
 
-    struct JudgeDetail
+    struct JudgeDetail //review by the judge
     {
         double risk = 0.0;
         std::string category = "safe";
@@ -120,7 +120,7 @@ namespace sealdesk
         std::string reason;
     };
     
-    struct Decision
+    struct Decision //final decision
     {
         Action action = Action::Allow;
         std::vector<Finding> findings;
@@ -176,6 +176,30 @@ namespace sealdesk
         std::unordered_map<std::string, std::string> extra;
     };
 
-    
+    inline std::string mask(std::string_view value, std::size_t keep = 2)
+    {
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
+        {
+            value.remove_prefix(1);
+        }
 
-}
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
+        {
+            value.remove_suffix(1);
+        } 
+
+        if (value.size() <= keep * 2)
+        {
+            return std::string(value.size(), '*');
+        }
+
+        const std::size_t stars = std::min<std::size_t>(value.size() - keep * 2, 12);
+        std::string out;
+        out.reserve(keep * 2 + stars);
+        out.append(value.substr(0, keep));
+        out.append(stars, '*');
+        out.append(value.substr(value.size() - keep));
+        return out;
+    }
+
+}//namespace sealdesk
