@@ -446,6 +446,183 @@ public:
         };
     }
 
+    // Runs full input checks, streams upstream (or mock) deltas through a
+    // rolling overlap window, and invokes on_event() with SSE-formatted frames.
+    GatewayReply chat_stream(
+        std::string_view auth_header,
+        std::string_view user_token_header,
+        std::string_view model,
+        std::string_view user_prompt,
+        std::string_view session_id,
+        const std::function<bool(std::string_view)>& on_event)
+    {
+        const auto p = store_.snapshot();
+        const AgentProfile* agent = authenticate_(*p, auth_header);
+        if (!agent && p->require_auth)
+        {
+            return err_reply_(401, "auth.invalid", "Valid Authorization: Bearer <agent_key> required");
+        }
+
+        std::optional<UserIdentity> user;
+        if (!user_token_header.empty())
+        {
+            auto [u, uerr] = verify_sso_token(user_token_header, sso_key_, p->enterprise.sso);
+            if (!u) return err_reply_(401, "auth.user_invalid", uerr);
+            user = std::move(u);
+        }
+        else if (p->enterprise.enabled && p->enterprise.require_user_identity)
+        {
+            return err_reply_(401, "auth.user_missing", "X-User-Token (corporate SSO JWT) required");
+        }
+
+        if (user_prompt.size() > p->max_input_chars)
+        {
+            return err_reply_(413, "input.too_large", "Prompt exceeds max_input_chars");
+        }
+
+        const std::string aid = agent ? agent->id : "anonymous";
+        if (agent && p->kill_switch.contains(aid))
+        {
+            return err_reply_(403, "tools.kill_switch", "Agent is stopped by kill switch");
+        }
+
+        const auto eff = resolve_permissions(*p, agent, user);
+        if (!p->model_allowed(agent, model))
+        {
+            return err_reply_(403, "model.not_allowed", "Model is not permitted for agent");
+        }
+        if (user && !eff.allowed_models.contains(model))
+        {
+            return err_reply_(403, "rbac.model_denied", "Model is not permitted for user corporate role");
+        }
+
+        const std::string req_id = next_req_id_();
+        const std::string sess = session_id.empty() ? "default" : std::string(session_id);
+        const std::string fp = detail::sha256_hex_short(std::string(model) + "|" + std::string(user_prompt));
+        if (auto lf = loop_.check(aid, sess, fp, p->loop))
+        {
+            audit_.append(AuditRecord{
+                0, 0.0, req_id, "chat", aid, user ? user->email : "",
+                sess, Direction::Input, lf->action, lf->detail,
+                lf->control_id, lf->owasp, p->hash, p->version, "", ""
+            });
+            return err_reply_(429, lf->control_id, lf->detail);
+        }
+
+        Context ctx{req_id, aid, sess, p->hash, p->version, Direction::Input, "user", std::nullopt, user};
+        Decision d = inspect(user_prompt, ctx, *p);
+        if (d.action == Action::Block)
+        {
+            const Finding* prim = d.primary();
+            const std::string cid = prim ? prim->control_id : "blocked";
+            audit_.append(AuditRecord{
+                0, 0.0, req_id, "chat", aid, user ? user->email : "",
+                sess, Direction::Input, Action::Block,
+                prim ? prim->detail : "blocked", cid,
+                prim ? prim->owasp : "LLM01", p->hash, p->version, "", ""
+            });
+            return err_reply_(403, cid, prim ? prim->detail : "Blocked by policy");
+        }
+
+        const auto mit = p->models.find(model);
+        const ModelSpec& mcfg = mit->second;
+        const int est_in = static_cast<int>(d.text.size() / 4 + 1);
+        auto [ok_agent, bf] = ledger_.reserve(aid, p->budget_for(agent), mcfg, est_in, 256);
+        if (!ok_agent)
+        {
+            audit_.append(AuditRecord{
+                0, 0.0, req_id, "chat", aid, user ? user->email : "",
+                sess, Direction::Input, Action::Block, bf.front().detail,
+                bf.front().control_id, bf.front().owasp, p->hash, p->version, "", ""
+            });
+            return err_reply_(429, bf.front().control_id, bf.front().detail);
+        }
+
+        Context out_ctx{req_id, aid, sess, p->hash, p->version, Direction::Output, "model", std::nullopt, user};
+        std::string tail;
+        constexpr std::size_t kOverlap = 128;
+        bool blocked = false;
+        std::string blocked_code;
+
+        auto inspect_and_emit = [&](std::string_view delta) -> bool
+        {
+            std::string window;
+            window.reserve(tail.size() + delta.size());
+            window.append(tail);
+            window.append(delta);
+
+            Decision out_dec = inspect(window, out_ctx, *p);
+            if (out_dec.action == Action::Block)
+            {
+                const Finding* prim = out_dec.primary();
+                blocked = true;
+                blocked_code = prim ? prim->control_id : "output.blocked";
+                audit_.append(AuditRecord{
+                    0, 0.0, req_id, "chat", aid, user ? user->email : "",
+                    sess, Direction::Output, Action::Block,
+                    prim ? prim->detail : "stream output blocked", blocked_code,
+                    prim ? prim->owasp : "LLM02", p->hash, p->version, "", ""
+                });
+                const std::string err_ev =
+                    "data: {\"error\":{\"code\":" + detail::json_escape(blocked_code) +
+                    ",\"message\":\"stream blocked by policy\"}}\n\n";
+                on_event(err_ev);
+                return false;
+            }
+            if (window.size() <= kOverlap)
+            {
+                tail = std::move(window);
+            }
+            else
+            {
+                tail = window.substr(window.size() - kOverlap);
+            }
+
+            std::string safe_delta(delta);
+            if (out_dec.action == Action::Redact)
+            {
+                safe_delta = inspect(delta, out_ctx, *p).text;
+            }
+            const std::string ev =
+                "data: {\"id\":" + detail::json_escape(req_id) +
+                ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" +
+                detail::json_escape(safe_delta) + "}}]}\n\n";
+            return on_event(ev);
+        };
+
+        if (model != "mock/vulnerable-llm" && upstream_.enabled())
+        {
+            auto up = upstream_.chat_completion_stream(model, d.text, inspect_and_emit);
+            if (!up.ok && !blocked)
+            {
+                return err_reply_(up.status == 503 ? 503 : 502, "upstream.error",
+                                  up.error.empty() ? "Upstream stream failed" : up.error);
+            }
+        }
+        else
+        {
+            const std::string mock = "Happy to help: " + d.text;
+            for (std::size_t off = 0; off < mock.size(); off += 16)
+            {
+                if (!inspect_and_emit(std::string_view(mock).substr(off, std::min<std::size_t>(16, mock.size() - off))))
+                {
+                    break;
+                }
+            }
+        }
+
+        if (!blocked)
+        {
+            audit_.append(AuditRecord{
+                0, 0.0, req_id, "chat", aid, user ? user->email : "",
+                sess, Direction::Output, d.action, "stream completed",
+                d.primary() ? d.primary()->control_id : "", "", p->hash, p->version, "", ""
+            });
+        }
+        on_event("data: [DONE]\n\n");
+        return {200, ""};
+    }
+
     GatewayReply tool_call(
         std::string_view auth_header,
         std::string_view user_token_header,
