@@ -393,6 +393,18 @@ public:
         int tpm = 0;
     };
 
+    Ledger() = default;
+
+    explicit Ledger(std::filesystem::path path)
+        : path_(std::move(path))
+    {
+        if (path_.has_parent_path())
+        {
+            std::filesystem::create_directories(path_.parent_path());
+        }
+        replay_();
+    }
+
     std::pair<bool, std::vector<Finding>> reserve(
         const std::string& principal,
         const Budget& budget,
@@ -453,6 +465,7 @@ public:
         rec.usd_used += cost;
         rec.minute_events.emplace_back(now, total_tok);
         rec.minute_tokens += total_tok;
+        persist_(principal, cost);
         return {true, fs};
     }
 
@@ -488,6 +501,44 @@ private:
         }
     }
 
+    void persist_(std::string_view principal, double cost) const
+    {
+        if (path_.empty())
+        {
+            return;
+        }
+        std::ofstream out(path_, std::ios::app);
+        out << std::setprecision(17)
+            << "{\"principal\":" << detail::json_escape(principal)
+            << ",\"cost\":" << cost << "}\n";
+    }
+
+    void replay_()
+    {
+        if (path_.empty())
+        {
+            return;
+        }
+        std::ifstream in(path_);
+        if (!in)
+        {
+            return;
+        }
+        std::string line;
+        while (std::getline(in, line))
+        {
+            auto obj = detail::parse_jwt_object(line);
+            if (!obj) continue;
+            auto p = detail::find_str(obj->strings, "principal");
+            auto c = detail::find_num(obj->numbers, "cost");
+            if (p && c && *c >= 0.0)
+            {
+                entries_[std::string(*p)].usd_used += *c;
+            }
+        }
+    }
+
+    std::filesystem::path path_;
     mutable std::mutex mu_;
     StringMap<Entry> entries_;
 };
@@ -495,6 +546,18 @@ private:
 class TaintStore
 {
 public:
+    TaintStore() = default;
+
+    explicit TaintStore(std::filesystem::path path)
+        : path_(std::move(path))
+    {
+        if (path_.has_parent_path())
+        {
+            std::filesystem::create_directories(path_.parent_path());
+        }
+        replay_();
+    }
+
     void add(
         const std::string& principal,
         const std::vector<std::string>& labels,
@@ -505,7 +568,10 @@ public:
         auto& st = state_[principal];
         for (const auto& l : labels)
         {
-            st.labels.insert(l);
+            if (st.labels.insert(l).second)
+            {
+                persist_label_(principal, l);
+            }
         }
 
         if (std::find(labels.begin(), labels.end(), "secret") != labels.end())
@@ -519,16 +585,16 @@ public:
                 }
                 else
                 {
-                    if (cur.size() >= min_chars)
+                    if (cur.size() >= min_chars && st.secret_tokens.insert(cur).second)
                     {
-                        st.secret_tokens.insert(cur);
+                        persist_secret_(principal, cur);
                     }
                     cur.clear();
                 }
             }
-            if (cur.size() >= min_chars)
+            if (cur.size() >= min_chars && st.secret_tokens.insert(cur).second)
             {
-                st.secret_tokens.insert(cur);
+                persist_secret_(principal, cur);
             }
         }
     }
@@ -595,6 +661,47 @@ private:
         StringSet secret_tokens;
     };
 
+    void persist_label_(std::string_view principal, std::string_view label) const
+    {
+        if (path_.empty()) return;
+        std::ofstream out(path_, std::ios::app);
+        out << "{\"principal\":" << detail::json_escape(principal)
+            << ",\"label\":" << detail::json_escape(label) << "}\n";
+    }
+
+    void persist_secret_(std::string_view principal, std::string_view token) const
+    {
+        if (path_.empty()) return;
+        std::ofstream out(path_, std::ios::app);
+        out << "{\"principal\":" << detail::json_escape(principal)
+            << ",\"secret\":" << detail::json_escape(token) << "}\n";
+    }
+
+    void replay_()
+    {
+        if (path_.empty()) return;
+        std::ifstream in(path_);
+        if (!in) return;
+        std::string line;
+        while (std::getline(in, line))
+        {
+            auto obj = detail::parse_jwt_object(line);
+            if (!obj) continue;
+            auto p = detail::find_str(obj->strings, "principal");
+            if (!p) continue;
+            auto& st = state_[std::string(*p)];
+            if (auto l = detail::find_str(obj->strings, "label"))
+            {
+                st.labels.insert(std::string(*l));
+            }
+            if (auto s = detail::find_str(obj->strings, "secret"))
+            {
+                st.secret_tokens.insert(std::string(*s));
+            }
+        }
+    }
+
+    std::filesystem::path path_;
     mutable std::mutex mu_;
     StringMap<State> state_;
 };
