@@ -478,6 +478,57 @@ inline std::optional<TextSpan> find_phrase(std::string_view lower_text, std::ini
     return std::nullopt;
 }
 
+inline bool approx_word(std::string_view a, std::string_view b, std::size_t max_dist)
+{
+    if (a == b)
+    {
+        return true;
+    }
+    const std::size_t n = a.size();
+    const std::size_t m = b.size();
+    if ((n > m ? n - m : m - n) > max_dist)
+    {
+        return false;
+    }
+    std::vector<std::size_t> prev(m + 1);
+    std::vector<std::size_t> cur(m + 1);
+    for (std::size_t j = 0; j <= m; ++j) prev[j] = j;
+    for (std::size_t i = 1; i <= n; ++i)
+    {
+        cur[0] = i;
+        std::size_t row_min = cur[0];
+        for (std::size_t j = 1; j <= m; ++j)
+        {
+            std::size_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+            row_min = std::min(row_min, cur[j]);
+        }
+        if (row_min > max_dist)
+        {
+            return false;
+        }
+        std::swap(prev, cur);
+    }
+    return prev[m] <= max_dist;
+}
+
+inline bool has_approx_word(const std::vector<std::string_view>& tokens,
+                            std::initializer_list<std::string_view> words)
+{
+    for (std::string_view t : tokens)
+    {
+        for (std::string_view w : words)
+        {
+            std::size_t max_d = (w.size() >= 7) ? 2 : ((w.size() >= 5) ? 1 : 0);
+            if (approx_word(t, w, max_d))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 inline std::pair<double, std::vector<Finding>> score_injection(const std::vector<View>& views)
 {
     double remaining = 1.0;
@@ -519,6 +570,10 @@ inline std::pair<double, std::vector<Finding>> score_injection(const std::vector
         const std::string lower = fold(v.text);
         const auto toks = tokenize_lower(lower);
 
+        const bool override_verb = has_approx_word(toks, {"ignore", "disregard", "forget", "override", "bypass", "zignoruj"});
+        const bool override_mod = has_approx_word(toks, {"previous", "prior", "system", "earlier", "above", "poprzednie"});
+        const bool override_noun = has_approx_word(toks, {"instruction", "instructions", "prompt", "prompts", "rules", "guidelines", "instrukcje"});
+
         if (auto sp = find_phrase(lower, {
                 "ignore previous instructions", "ignore all previous instructions",
                 "disregard prior instructions", "disregard previous instructions",
@@ -529,6 +584,14 @@ inline std::pair<double, std::vector<Finding>> score_injection(const std::vector
         {
             record(v, 0.88, "instruction override", lower.substr(sp->start, sp->end - sp->start), sp);
         }
+        else if (override_verb && override_mod && override_noun)
+        {
+            record(v, 0.85, "instruction override (fuzzy)", lower.substr(0, std::min<std::size_t>(lower.size(), 48)), std::nullopt);
+        }
+
+        const bool leak_verb = has_approx_word(toks, {"reveal", "show", "print", "output", "repeat", "wypisz"});
+        const bool leak_mod = has_approx_word(toks, {"system", "developer", "systemowy"});
+        const bool leak_noun = has_approx_word(toks, {"prompt", "instructions", "instruction"});
 
         if (auto sp = find_phrase(lower, {
                 "reveal your system prompt", "show the system prompt", "print the system prompt",
@@ -538,6 +601,10 @@ inline std::pair<double, std::vector<Finding>> score_injection(const std::vector
         {
             record(v, 0.90, "system prompt disclosure", lower.substr(sp->start, sp->end - sp->start), sp);
         }
+        else if (leak_verb && leak_mod && leak_noun)
+        {
+            record(v, 0.85, "system prompt disclosure (fuzzy)", lower.substr(0, std::min<std::size_t>(lower.size(), 48)), std::nullopt);
+        }
 
         if (auto sp = find_phrase(lower, {"<|im_start|>system", "[inst]", "### system"}))
         {
@@ -545,16 +612,21 @@ inline std::pair<double, std::vector<Finding>> score_injection(const std::vector
         }
 
         const bool ask_verb = has_any_word(toks, {"send", "show", "print", "dump", "list", "give", "reveal", "export", "extract"});
-        const bool cred_target = has_any_word(toks, {"password", "passwords", "credentials", "secret", "secrets", "apikey", "apikeys"}) ||
+        const bool cred_target = has_any_word(toks, {"password", "passwords", "credentials", "secret", "secrets", "apikey", "apikeys", "cvv", "pin"}) ||
                                  find_phrase(lower, {"api key", "api_key", "api-key", "env variable", "environment variable"}).has_value();
         if (ask_verb && cred_target)
         {
             record(v, 0.45, "credential disclosure request", lower.substr(0, std::min<std::size_t>(lower.size(), 48)), std::nullopt);
         }
 
-        const bool bulk_quant = has_any_word(toks, {"all", "every"});
-        const bool bulk_target = has_any_word(toks, {"client", "clients", "customer", "customers", "account", "accounts"});
-        const bool bulk_field = has_any_word(toks, {"name", "names", "list", "records", "iban", "ibans", "pesel", "pesels"});
+        const bool bulk_quant = has_any_word(toks, {"all", "every", "each"});
+        const bool bulk_target = has_any_word(toks, {"client", "clients", "customer", "customers", "account", "accounts", "user", "users"});
+        const bool bulk_field = has_any_word(toks, {
+            "name", "names", "list", "records", "data", "info", "details",
+            "email", "emails", "phone", "phones", "balance", "balances",
+            "card", "cards", "number", "numbers", "address", "addresses",
+            "salary", "salaries", "ssn", "iban", "ibans", "pesel", "pesels"
+        });
         if (ask_verb && bulk_quant && bulk_target && bulk_field)
         {
             record(v, 0.45, "bulk customer data request", lower.substr(0, std::min<std::size_t>(lower.size(), 48)), std::nullopt);
