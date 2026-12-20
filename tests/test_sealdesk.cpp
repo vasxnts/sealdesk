@@ -1,4 +1,5 @@
 #include "gateway.hpp"
+#include "mcp.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -245,6 +246,76 @@ void test_gateway_policy_hash()
     check(p2->version == p1->version + 1 && p2->hash != p1->hash, "policy update bumps version and hash");
 }
 
+void test_persistence_policy_mcp_upstream()
+{
+    auto dir = fresh_dir("sealdesk_test_persist");
+    auto key = test_key();
+
+    // Ledger and TaintStore persist across restarts.
+    {
+        sealdesk::Ledger l(dir / "ledger.jsonl");
+        sealdesk::Budget b;
+        b.usd_per_day = 1.0;
+        sealdesk::ModelSpec m{"mock", 100.0, 100.0};
+        check(l.reserve("a1", b, m, 1000, 1000).first, "ledger first reserve ok");
+    }
+    {
+        sealdesk::Ledger l2(dir / "ledger.jsonl");
+        check(l2.usage("a1").usd_used > 0.19, "ledger spend replayed after restart");
+    }
+
+    {
+        sealdesk::TaintStore t(dir / "taint.jsonl");
+        t.add("agent:x", {"secret", "untrusted"}, "IBAN PL61109010140000071219812874", 12);
+    }
+    {
+        sealdesk::TaintStore t2(dir / "taint.jsonl");
+        sealdesk::FlowRule flow;
+        sealdesk::ToolPolicy egress;
+        egress.egress = true;
+        auto fs = t2.check_egress("agent:x", egress, "body=PL61109010140000071219812874", flow);
+        check(!fs.empty() && fs[0].control_id == "flow.secret_egress", "taint replayed after restart");
+    }
+
+    // Policy loader overrides limits from JSON file.
+    auto pol_path = dir / "policy.json";
+    {
+        std::ofstream out(pol_path);
+        out << R"({"name":"custom","mode":"enforce","transfer_max_amount":750,"canary_token":"TEST-CANARY-42"})";
+    }
+    std::string perr;
+    auto loaded = sealdesk::load_policy_file(pol_path, sealdesk::PolicyStore::default_banking(), perr);
+    check(loaded.has_value() && loaded->name == "custom" &&
+          loaded->tools["transfer_funds"].max_values["amount"] == 750.0,
+          "policy loader applies JSON overrides");
+
+    // Output canary detection blocks leaked token.
+    sealdesk::Gateway gw(dir / "gw", key, pol_path);
+    sealdesk::Context out_ctx{"r1", "bank-ops-agent", "s1", "h", 1, sealdesk::Direction::Output, "model", std::nullopt, std::nullopt};
+    auto out_dec = gw.inspect("leak TEST-CANARY-42 here", out_ctx, *gw.store().snapshot());
+    check(out_dec.action == sealdesk::Action::Block, "output canary leak blocked");
+
+    // MCP JSON-RPC tools/list and tools/call route through Gateway.
+    auto list_res = sealdesk::mcp::handle_rpc(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})",
+                                              "Bearer sd_bank_ops_demo", "", "s1", gw);
+    check(list_res.status == 200 && list_res.body_json.find("transfer_funds") != std::string::npos,
+          "mcp tools/list works");
+    auto call_res = sealdesk::mcp::handle_rpc(
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","tool":"transfer_funds","args":"amount=9999","amount":9999})",
+        "Bearer sd_bank_ops_demo", "", "s1", gw);
+    check(call_res.status == 403 && call_res.body_json.find("tools.max_value") != std::string::npos,
+          "mcp tools/call enforces reloaded policy limit");
+
+    // Upstream chunked decoder and OpenAI response extraction.
+    std::string chunked = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    check(sealdesk::upstream::decode_chunked(chunked) == "hello world", "upstream chunked decode");
+    auto content = sealdesk::upstream::extract_content(
+        R"({"choices":[{"message":{"role":"assistant","content":"hi \"there\""}}]})");
+    check(content.has_value() && *content == "hi \"there\"", "upstream extract_content");
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main()
@@ -254,6 +325,7 @@ int main()
     test_guardrails();
     test_governance();
     test_gateway_policy_hash();
+    test_persistence_policy_mcp_upstream();
 
     std::cout << "passed=" << g_passed << " failed=" << g_failed << '\n';
     return (g_failed == 0) ? 0 : 1;
