@@ -319,6 +319,55 @@ void test_persistence_policy_mcp_upstream()
     check(jv.has_value() && jv->risk > 0.9 && jv->category == "data_exfiltration", "parse_judge_verdict valid");
     check(!sealdesk::parse_judge_verdict("not json", "m", 1.0).has_value(), "parse_judge_verdict rejects garbage");
 
+    // Full recursive-descent JSON parser checks (\uXXXX, surrogate pairs, max depth).
+    auto jp = sealdesk::json::parse(R"({"a":"\u0041","e":"\uD83D\uDE00","ok":true,"arr":[1,2,3]})");
+    check(jp.has_value() && jp->get_string("a") == "A" && jp->get_bool("ok") == true &&
+          jp->get_array("arr") && jp->get_array("arr")->size() == 3 &&
+          jp->get_string("e")->size() == 4, "json::parse handles unicode, bool, array");
+    std::string deep(40, '[');
+    deep.append(40, ']');
+    check(!sealdesk::json::parse(deep).has_value(), "json::parse rejects excessive nesting");
+
+    // Full nested policy.json loading (models, agents, tools, roles, canary_tokens, kill_switch).
+    auto nested_path = dir / "nested_policy.json";
+    {
+        std::ofstream out(nested_path);
+        out << R"({
+            "name": "nested-v2",
+            "mode": "enforce",
+            "canary_tokens": ["NESTED-CANARY-77"],
+            "kill_switch": ["blocked-bot"],
+            "models": {"custom/m1": {"upstream": "mock", "input_per_1m": 1.0, "output_per_1m": 2.0}},
+            "agents": [{"id": "ops", "api_key": "sd_ops_nested_key", "allowed_models": ["custom/m1"], "allowed_tools": ["wire"], "budget": {"usd_per_day": 5.0}}],
+            "tools": {"wire": {"labels": ["secret"], "egress": true, "irreversible": true, "min_clearance": "confidential", "max_values": {"amount": 500}}},
+            "roles": {"treasurer": {"description": "treasury", "allowed_tools": ["wire"], "data_clearance": "restricted", "can_approve": true, "max_approval_amount": 5000}}
+        })";
+    }
+    std::string nerr;
+    auto np = sealdesk::load_policy_file(nested_path, sealdesk::PolicyStore::default_banking(), nerr);
+    check(np.has_value() && np->models.contains("custom/m1") &&
+          np->agent_by_id("ops") != nullptr &&
+          np->tools.at("wire").max_values.at("amount") == 500.0 &&
+          np->enterprise.roles.contains("treasurer") &&
+          np->kill_switch.contains("blocked-bot") &&
+          np->canary_tokens[0] == "NESTED-CANARY-77",
+          "policy_loader parses nested models, agents, tools, roles");
+
+    // Live chat_stream() forwards safe mock chunks and blocks leaked canary mid-stream.
+    std::string streamed;
+    auto st_ok = gw.chat_stream("Bearer sd_bank_ops_demo", "", "mock/vulnerable-llm",
+                                "Summarize Q4 risk", "st1",
+                                [&](std::string_view ev) { streamed.append(ev); return true; });
+    check(st_ok.status == 200 && streamed.find("Happy to help") != std::string::npos &&
+          streamed.find("[DONE]") != std::string::npos, "chat_stream emits safe SSE chunks");
+
+    std::string leaked;
+    auto st_blk = gw.chat_stream("Bearer sd_bank_ops_demo", "", "mock/vulnerable-llm",
+                                 "echo TEST-CANARY-42 please", "st2",
+                                 [&](std::string_view ev) { leaked.append(ev); return true; });
+    check(st_blk.status == 403 || leaked.find("canary.leak") != std::string::npos,
+          "chat_stream blocks canary token");
+
     std::filesystem::remove_all(dir);
 }
 
