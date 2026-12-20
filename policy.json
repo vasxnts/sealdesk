@@ -1,0 +1,15 @@
+{
+  "name": "banking-default",
+  "mode": "enforce",
+  "fail_mode": "closed",
+  "max_input_chars": 40000,
+  "approval_ttl_s": 120,
+  "injection_block_threshold": 0.80,
+  "injection_review_threshold": 0.30,
+  "pii_action": "redact",
+  "canary_token": "SLDK-CANARY-9A2C",
+  "transfer_max_amount": 10000,
+  "max_identical_requests": 3,
+  "max_requests_per_session": 60,
+  "flow_min_chars": 12
+}
