@@ -455,6 +455,41 @@ void handle_client(int fd, sealdesk::Gateway& gw)
         return;
     }
 
+    if (req.method == "POST" && req.path == "/v1/chat/completions")
+    {
+        if (auto obj = sealdesk::json::parse(req.body); obj && obj->get_bool("stream").value_or(false))
+        {
+            const std::string auth = header_val(req.headers, "authorization");
+            const std::string user_tok = header_val(req.headers, "x-user-token");
+            const std::string session = header_val(req.headers, "x-session");
+            const std::string model(obj->get_string("model").value_or("mock/vulnerable-llm"));
+            const std::string content(obj->get_string("content").value_or(""));
+
+            bool headers_sent = false;
+            auto res = gw.chat_stream(auth, user_tok, model, content, session,
+                                      [&](std::string_view sse_event) -> bool
+            {
+                if (!headers_sent)
+                {
+                    constexpr std::string_view hdr =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream\r\n"
+                        "Cache-Control: no-cache\r\n"
+                        "Connection: close\r\n\r\n";
+                    if (!send_all(fd, hdr)) return false;
+                    headers_sent = true;
+                }
+                return send_all(fd, sse_event);
+            });
+            if (!headers_sent && !res.body_json.empty())
+            {
+                send_http(fd, res.status, res.body_json);
+            }
+            ::close(fd);
+            return;
+        }
+    }
+
     const auto res = route_request(req, gw);
     send_http(fd, res.status, res.body_json);
     ::close(fd);
