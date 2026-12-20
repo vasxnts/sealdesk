@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audit.hpp"
+#include "json.hpp"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -265,6 +267,44 @@ public:
         return res;
     }
 
+    // Streams SSE data frames from an OpenAI-compatible endpoint and invokes
+    // on_delta() for each text delta. Returning false aborts the stream early.
+    Result chat_completion_stream(
+        std::string_view model,
+        std::string_view prompt,
+        const std::function<bool(std::string_view)>& on_delta)
+    {
+        if (!cfg_.configured())
+        {
+            return {false, 0, "", "upstream not configured"};
+        }
+        if (!allow_request_())
+        {
+            return {false, 503, "", "upstream circuit open"};
+        }
+
+        if (model.starts_with("openrouter/"))
+        {
+            model.remove_prefix(11);
+        }
+
+        const std::string payload =
+            "{\"model\":" + detail::json_escape(model) +
+            ",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":" +
+            detail::json_escape(prompt) + "}]}";
+
+        Result res = stream_post_json_(payload, on_delta);
+        if (res.ok)
+        {
+            record_success_();
+        }
+        else
+        {
+            record_failure_();
+        }
+        return res;
+    }
+
 private:
     static double now_s_()
     {
@@ -422,6 +462,171 @@ private:
         }
 
         return {status >= 200 && status < 300, status, std::move(resp_body), ""};
+    }
+
+    Result stream_post_json_(
+        const std::string& body,
+        const std::function<bool(std::string_view)>& on_delta)
+    {
+        auto parsed = parse_url(cfg_.url);
+        if (!parsed)
+        {
+            return {false, 0, "", "invalid upstream url"};
+        }
+
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        if (::getaddrinfo(parsed->host.c_str(), parsed->port.c_str(), &hints, &res) != 0 || !res)
+        {
+            return {false, 0, "", "dns lookup failed"};
+        }
+
+        int fd = -1;
+        for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next)
+        {
+            fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (fd < 0) continue;
+            timeval tv{};
+            tv.tv_sec = cfg_.timeout_s;
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (::connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+            ::close(fd);
+            fd = -1;
+        }
+        ::freeaddrinfo(res);
+        if (fd < 0)
+        {
+            return {false, 0, "", "upstream connect failed"};
+        }
+
+        std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(nullptr, &SSL_CTX_free);
+        std::unique_ptr<SSL, decltype(&SSL_free)> ssl(nullptr, &SSL_free);
+        if (parsed->tls)
+        {
+            ctx.reset(SSL_CTX_new(TLS_client_method()));
+            if (!ctx || SSL_CTX_set_default_verify_paths(ctx.get()) != 1)
+            {
+                ::close(fd);
+                return {false, 0, "", "tls ctx init failed"};
+            }
+            SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+            ssl.reset(SSL_new(ctx.get()));
+            if (!ssl)
+            {
+                ::close(fd);
+                return {false, 0, "", "tls init failed"};
+            }
+            SSL_set_fd(ssl.get(), fd);
+            SSL_set_tlsext_host_name(ssl.get(), parsed->host.c_str());
+            SSL_set1_host(ssl.get(), parsed->host.c_str());
+            if (SSL_connect(ssl.get()) != 1)
+            {
+                ::close(fd);
+                return {false, 0, "", "tls handshake failed"};
+            }
+        }
+
+        std::ostringstream req;
+        req << "POST " << parsed->path << " HTTP/1.1\r\n"
+            << "Host: " << parsed->host << "\r\n"
+            << "User-Agent: sealdesk/0.1\r\n"
+            << "Authorization: Bearer " << cfg_.api_key << "\r\n"
+            << "Accept: text/event-stream\r\n"
+            << "Content-Type: application/json\r\n"
+            << "Content-Length: " << body.size() << "\r\n"
+            << "Connection: close\r\n\r\n"
+            << body;
+        const std::string wire = req.str();
+        std::size_t sent = 0;
+        while (sent < wire.size())
+        {
+            int n = ssl ? SSL_write(ssl.get(), wire.data() + sent, static_cast<int>(wire.size() - sent))
+                        : static_cast<int>(::send(fd, wire.data() + sent, wire.size() - sent, MSG_NOSIGNAL));
+            if (n <= 0)
+            {
+                ::close(fd);
+                return {false, 0, "", "upstream write failed"};
+            }
+            sent += static_cast<std::size_t>(n);
+        }
+
+        std::string buf_acc;
+        char chunk[4096];
+        bool headers_done = false;
+        int status = 0;
+
+        auto process_line = [&](std::string_view line) -> bool
+        {
+            if (!line.empty() && line.back() == '\r')
+            {
+                line.remove_suffix(1);
+            }
+            if (!line.starts_with("data:"))
+            {
+                return true;
+            }
+            line.remove_prefix(5);
+            while (!line.empty() && line.front() == ' ') line.remove_prefix(1);
+            if (line == "[DONE]")
+            {
+                return false;
+            }
+            auto parsed_frame = json::parse(line);
+            if (!parsed_frame) return true;
+            const auto* choices = parsed_frame->get_array("choices");
+            if (!choices || choices->empty()) return true;
+            const auto* delta = (*choices)[0].find("delta");
+            if (!delta) return true;
+            if (auto content = delta->get_string("content"); content && !content->empty())
+            {
+                return on_delta(*content);
+            }
+            return true;
+        };
+
+        bool aborted = false;
+        while (!aborted)
+        {
+            int n = ssl ? SSL_read(ssl.get(), chunk, sizeof(chunk))
+                        : static_cast<int>(::recv(fd, chunk, sizeof(chunk), 0));
+            if (n <= 0) break;
+            buf_acc.append(chunk, static_cast<std::size_t>(n));
+
+            if (!headers_done)
+            {
+                auto hdr_end = buf_acc.find("\r\n\r\n");
+                if (hdr_end == std::string::npos) continue;
+                auto sp = buf_acc.find(' ');
+                if (sp != std::string::npos && sp < hdr_end)
+                {
+                    status = std::atoi(buf_acc.c_str() + sp + 1);
+                }
+                buf_acc.erase(0, hdr_end + 4);
+                headers_done = true;
+                if (status < 200 || status >= 300)
+                {
+                    ::close(fd);
+                    return {false, status, buf_acc, "upstream stream error"};
+                }
+            }
+
+            std::size_t nl = 0;
+            while ((nl = buf_acc.find('\n')) != std::string::npos)
+            {
+                std::string line = buf_acc.substr(0, nl);
+                buf_acc.erase(0, nl + 1);
+                if (!process_line(line))
+                {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+        ::close(fd);
+        return {headers_done && status >= 200 && status < 300, status, "", ""};
     }
 
     Config cfg_;
