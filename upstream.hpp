@@ -368,6 +368,7 @@ private:
         std::ostringstream req;
         req << "POST " << parsed->path << " HTTP/1.1\r\n"
             << "Host: " << parsed->host << "\r\n"
+            << "User-Agent: sealdesk/0.1\r\n"
             << "Authorization: Bearer " << cfg_.api_key << "\r\n"
             << "Content-Type: application/json\r\n"
             << "Content-Length: " << body.size() << "\r\n"
