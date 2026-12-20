@@ -6,6 +6,8 @@
 #include "identity.hpp"
 #include "models.hpp"
 #include "policy.hpp"
+#include "policy_loader.hpp"
+#include "upstream.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -63,16 +65,68 @@ struct GatewayReply
 class Gateway
 {
 public:
-    Gateway(std::filesystem::path data_dir, std::vector<std::uint8_t> hmac_key)
+    Gateway(std::filesystem::path data_dir,
+            std::vector<std::uint8_t> hmac_key,
+            std::filesystem::path policy_path = {},
+            upstream::Config upstream_cfg = upstream::Config::from_env())
         : audit_(data_dir, hmac_key),
           approvals_(data_dir / "approvals.jsonl"),
+          ledger_(data_dir / "ledger.jsonl"),
+          taint_(data_dir / "taint.jsonl"),
+          upstream_(std::move(upstream_cfg)),
+          policy_path_(std::move(policy_path)),
           sso_key_(std::move(hmac_key))
     {
+        if (!policy_path_.empty() && std::filesystem::exists(policy_path_))
+        {
+            std::string err;
+            auto cur = store_.snapshot();
+            if (auto loaded = load_policy_file(policy_path_, *cur, err))
+            {
+                store_.update(std::move(*loaded));
+            }
+        }
     }
 
     PolicyStore& store() { return store_; }
     AuditLog& audit() { return audit_; }
     ApprovalStore& approvals() { return approvals_; }
+
+    GatewayReply reload_policy(std::string_view user_token_header)
+    {
+        auto cur = store_.snapshot();
+        if (!user_token_header.empty())
+        {
+            auto [u, uerr] = verify_sso_token(user_token_header, sso_key_, cur->enterprise.sso);
+            if (!u) return err_reply_(401, "auth.user_invalid", uerr);
+            auto eff = resolve_permissions(*cur, nullptr, u);
+            if (!eff.can_edit_policy)
+            {
+                return err_reply_(403, "rbac.policy_edit_denied", "Role cannot reload policy");
+            }
+        }
+        else if (cur->enterprise.enabled && cur->enterprise.require_user_identity)
+        {
+            return err_reply_(401, "auth.user_missing", "X-User-Token required");
+        }
+        if (policy_path_.empty())
+        {
+            return err_reply_(400, "policy.no_file", "SEALDESK_POLICY_FILE not configured");
+        }
+        std::string err;
+        auto next = load_policy_file(policy_path_, *cur, err);
+        if (!next)
+        {
+            return err_reply_(400, "policy.invalid", err);
+        }
+        store_.update(std::move(*next));
+        auto updated = store_.snapshot();
+        return {
+            200,
+            "{\"version\":" + std::to_string(updated->version) +
+                ",\"hash\":" + detail::json_escape(updated->hash) + "}"
+        };
+    }
 
     Decision inspect(std::string_view text, const Context& ctx, const Policy& p)
     {
@@ -89,6 +143,20 @@ public:
         {
             auto sf = guardrails::scan_secrets(text, p.secrets);
             fs.insert(fs.end(), sf.begin(), sf.end());
+        }
+        if (p.canary.enabled && applies_to(p.canary.direction, ctx.direction))
+        {
+            for (const auto& tok : p.canary_tokens)
+            {
+                if (!tok.empty() && text.find(tok) != std::string_view::npos)
+                {
+                    fs.push_back(Finding{
+                        "canary.leak", p.canary.action, 1.0, std::nullopt,
+                        "output", "", "Canary token leaked in output", "LLM02"
+                    });
+                    break;
+                }
+            }
         }
 
         bool grey = false;
@@ -265,13 +333,51 @@ public:
             }
         }
 
-        const std::string reply_text = "Happy to help: " + d.text;
+        std::string reply_text = "Happy to help: " + d.text;
+        std::string source_tag = "mock";
+        if (model != "mock/vulnerable-llm" && upstream_.enabled())
+        {
+            auto up = upstream_.chat_completion(model, d.text);
+            if (!up.ok)
+            {
+                return err_reply_(up.status == 503 ? 503 : 502, "upstream.error",
+                                  up.error.empty() ? "Upstream request failed" : up.error);
+            }
+            if (auto content = upstream::extract_content(up.body))
+            {
+                reply_text = std::move(*content);
+                source_tag = "upstream";
+            }
+            else
+            {
+                return err_reply_(502, "upstream.parse", "Could not parse upstream completion");
+            }
+        }
+
+        // Inspect model output for leaked PII, secrets, or canary tokens.
+        Context out_ctx{req_id, aid, sess, p->hash, p->version, Direction::Output, "model", std::nullopt, user};
+        Decision out_dec = inspect(reply_text, out_ctx, *p);
+        if (out_dec.action == Action::Block)
+        {
+            const Finding* prim = out_dec.primary();
+            const std::string cid = prim ? prim->control_id : "output.blocked";
+            audit_.append(AuditRecord{
+                0, 0.0, req_id, "chat", aid, user ? user->email : "",
+                sess, Direction::Output, Action::Block,
+                prim ? prim->detail : "output blocked", cid,
+                prim ? prim->owasp : "LLM02", p->hash, p->version, "", ""
+            });
+            return err_reply_(403, cid, prim ? prim->detail : "Output blocked by policy");
+        }
+        reply_text = std::move(out_dec.text);
+
+        Action final_act = (out_dec.action > d.action) ? out_dec.action : d.action;
         audit_.append(AuditRecord{
             0, 0.0, req_id, "chat", aid, user ? user->email : "",
-            sess, Direction::Input, d.action,
-            d.action == Action::Redact ? "redacted PII before model" : "allowed",
-            d.primary() ? d.primary()->control_id : "", "",
-            p->hash, p->version, "", ""
+            sess, Direction::Input, final_act,
+            final_act == Action::Redact ? "redacted PII" : "allowed",
+            d.primary() ? d.primary()->control_id : (out_dec.primary() ? out_dec.primary()->control_id : ""),
+            "", p->hash, p->version, "", ""
         });
 
         return {
@@ -279,7 +385,8 @@ public:
             "{\"id\":" + detail::json_escape(req_id) +
                 ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
                 detail::json_escape(reply_text) +
-                "}}],\"sealdesk\":{\"action\":" + detail::json_escape(to_string(d.action)) +
+                "}}],\"sealdesk\":{\"action\":" + detail::json_escape(to_string(final_act)) +
+                ",\"upstream\":" + detail::json_escape(source_tag) +
                 ",\"detect_ms\":" + std::to_string(d.detect_ms) + "}}"
         };
     }
@@ -578,6 +685,8 @@ private:
     LoopGuard loop_;
     Ledger ledger_;
     TaintStore taint_;
+    upstream::Client upstream_;
+    std::filesystem::path policy_path_;
     std::vector<std::uint8_t> sso_key_;
     std::atomic<std::uint64_t> req_seq_{1};
 };

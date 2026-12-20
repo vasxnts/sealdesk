@@ -1,4 +1,5 @@
 #include "gateway.hpp"
+#include "mcp.hpp"
 #include "ui.hpp"
 
 #include <arpa/inet.h>
@@ -395,6 +396,16 @@ sealdesk::GatewayReply route_request(const HttpRequest& req, sealdesk::Gateway& 
         return gw.chat(auth, user_tok, model, content, session);
     }
 
+    if (req.method == "POST" && req.path == "/api/policy/reload")
+    {
+        return gw.reload_policy(user_tok);
+    }
+
+    if (req.method == "POST" && req.path == "/mcp")
+    {
+        return sealdesk::mcp::handle_rpc(req.body, auth, user_tok, session, gw);
+    }
+
     if (req.method == "POST" && req.path == "/v1/tools/call")
     {
         const auto obj = sealdesk::detail::parse_jwt_object(req.body);
@@ -509,7 +520,7 @@ private:
     std::vector<std::thread> workers_;
 };
 
-std::vector<std::uint8_t> load_hmac_key()
+std::vector<std::uint8_t> load_hmac_key(const std::string& data_dir)
 {
     if (const char* env = std::getenv("SEALDESK_HMAC_KEY"))
     {
@@ -521,12 +532,43 @@ std::vector<std::uint8_t> load_hmac_key()
         return std::vector<std::uint8_t>(sv.begin(), sv.end());
     }
 
+    std::filesystem::create_directories(data_dir);
+    const std::filesystem::path key_path = std::filesystem::path(data_dir) / ".hmac_key";
+    if (std::filesystem::exists(key_path))
+    {
+        std::ifstream in(key_path, std::ios::binary);
+        std::vector<std::uint8_t> key((std::istreambuf_iterator<char>(in)),
+                                      std::istreambuf_iterator<char>());
+        if (key.size() >= 16)
+        {
+            return key;
+        }
+    }
+
     std::vector<std::uint8_t> key(32);
     if (RAND_bytes(key.data(), static_cast<int>(key.size())) != 1)
     {
         throw std::runtime_error("RAND_bytes failed");
     }
-    std::cerr << "SEALDESK_HMAC_KEY not set; generated ephemeral 32-byte key\n";
+    int fd = ::open(key_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0)
+    {
+        ssize_t written = ::write(fd, key.data(), key.size());
+        ::fsync(fd);
+        ::close(fd);
+        if (written == static_cast<ssize_t>(key.size()))
+        {
+            std::cerr << "SEALDESK_HMAC_KEY not set; saved generated key to " << key_path << '\n';
+        }
+        else
+        {
+            std::cerr << "SEALDESK_HMAC_KEY not set; failed writing " << key_path << ", using ephemeral key\n";
+        }
+    }
+    else
+    {
+        std::cerr << "SEALDESK_HMAC_KEY not set; generated ephemeral 32-byte key\n";
+    }
     return key;
 }
 
@@ -562,10 +604,13 @@ int main()
     {
         const char* data_env = std::getenv("SEALDESK_DATA_DIR");
         const std::string data_dir = data_env ? data_env : "data";
+        const char* pol_env = std::getenv("SEALDESK_POLICY_FILE");
+        const std::filesystem::path policy_file = pol_env ? std::filesystem::path(pol_env)
+                                                          : (std::filesystem::exists("policy.json") ? std::filesystem::path("policy.json") : std::filesystem::path{});
         const int port = load_port();
         const std::size_t workers = load_workers();
 
-        sealdesk::Gateway gw(data_dir, load_hmac_key());
+        sealdesk::Gateway gw(data_dir, load_hmac_key(data_dir), policy_file);
         WorkerPool pool(workers, gw);
 
         int srv = ::socket(AF_INET, SOCK_STREAM, 0);
