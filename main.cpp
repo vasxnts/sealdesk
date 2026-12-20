@@ -1,5 +1,7 @@
+#include "anthropic.hpp"
 #include "gateway.hpp"
 #include "mcp.hpp"
+#include "sse.hpp"
 #include "ui.hpp"
 
 #include <arpa/inet.h>
@@ -381,6 +383,12 @@ sealdesk::GatewayReply route_request(const HttpRequest& req, sealdesk::Gateway& 
             return {400, R"({"error":"missing agent_id"})"};
         }
         return gw.set_kill_switch(*agent_id, *stopped, user_tok);
+    }
+
+    if (req.method == "POST" && req.path == "/v1/messages")
+    {
+        return sealdesk::anthropic::handle_messages(
+            req.body, header_val(req.headers, "x-api-key"), auth, user_tok, session, gw);
     }
 
     if (req.method == "POST" && req.path == "/v1/chat/completions")
