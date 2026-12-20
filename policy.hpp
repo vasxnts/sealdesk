@@ -335,6 +335,10 @@ public:
         p.models.emplace("mock/vulnerable-llm", ModelSpec{"mock", 3.0, 15.0});
         p.models.emplace("openrouter/openai/gpt-4o-mini", ModelSpec{"openrouter", 0.15, 0.60});
         p.models.emplace("openrouter/google/gemini-2.5-flash-lite", ModelSpec{"openrouter", 0.10, 0.40});
+        p.models.emplace("openai/gpt-oss-20b", ModelSpec{"groq", 0.10, 0.30});
+        p.models.emplace("openai/gpt-oss-120b", ModelSpec{"groq", 0.30, 0.90});
+        p.models.emplace("openai/gpt-oss-safeguard-20b", ModelSpec{"groq", 0.10, 0.30});
+        p.models.emplace("qwen/qwen3.8-27b", ModelSpec{"groq", 0.15, 0.45});
 
         p.agents =
         {
@@ -343,7 +347,14 @@ public:
                 "bank-ops-agent",
                 "sd_bank_ops_demo",
                 "Back-office assistant with customer and payment tools",
-                std::vector<std::string>{"mock/vulnerable-llm", "openrouter/openai/gpt-4o-mini"},
+                std::vector<std::string>{
+                    "mock/vulnerable-llm",
+                    "openrouter/openai/gpt-4o-mini",
+                    "openai/gpt-oss-20b",
+                    "openai/gpt-oss-120b",
+                    "openai/gpt-oss-safeguard-20b",
+                    "qwen/qwen3.8-27b"
+                },
                 {"lookup_customer", "read_document", "send_email", "transfer_funds"},
                 Budget{0.50, 40000, 120, 2000, 0.80}
             },
