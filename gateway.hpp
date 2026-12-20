@@ -242,6 +242,11 @@ public:
         auto [ok_agent, bf] = ledger_.reserve(aid, p->budget_for(agent), mcfg, est_in, 256);
         if (!ok_agent)
         {
+            audit_.append(AuditRecord{
+                0, 0.0, req_id, "chat", aid, user ? user->email : "",
+                sess, Direction::Input, Action::Block, bf.front().detail,
+                bf.front().control_id, bf.front().owasp, p->hash, p->version, "", ""
+            });
             return err_reply_(429, bf.front().control_id, bf.front().detail);
         }
         if (user && eff.daily_usd_cap.has_value())
@@ -251,6 +256,11 @@ public:
             auto [ok_u, ubf] = ledger_.reserve("user:" + user->sub, ub, mcfg, est_in, 256);
             if (!ok_u)
             {
+                audit_.append(AuditRecord{
+                    0, 0.0, req_id, "chat", aid, user->email,
+                    sess, Direction::Input, Action::Block, "User role daily USD cap exceeded",
+                    "budget.user_usd", "LLM10", p->hash, p->version, "", ""
+                });
                 return err_reply_(429, "budget.user_usd", "User role daily USD cap exceeded");
             }
         }

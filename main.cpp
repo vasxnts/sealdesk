@@ -1,4 +1,5 @@
 #include "gateway.hpp"
+#include "ui.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -104,11 +105,12 @@ bool send_all(int fd, std::string_view data)
     return true;
 }
 
-void send_http(int fd, int status, std::string_view body)
+void send_http(int fd, int status, std::string_view body,
+               std::string_view content_type = "application/json")
 {
     std::ostringstream os;
     os << "HTTP/1.1 " << status << ' ' << status_text(status)
-       << "\r\nContent-Type: application/json"
+       << "\r\nContent-Type: " << content_type
        << "\r\nContent-Length: " << body.size()
        << "\r\nConnection: close\r\n\r\n"
        << body;
@@ -423,6 +425,13 @@ void handle_client(int fd, sealdesk::Gateway& gw)
     if (err != 0)
     {
         send_http(fd, err, R"({"error":"bad request"})");
+        ::close(fd);
+        return;
+    }
+
+    if (req.method == "GET" && (req.path == "/" || req.path == "/index.html"))
+    {
+        send_http(fd, 200, sealdesk::kDashboardHtml, "text/html; charset=utf-8");
         ::close(fd);
         return;
     }
