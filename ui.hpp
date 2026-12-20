@@ -196,7 +196,13 @@ inline constexpr std::string_view kDashboardHtml = R"HTML(<!doctype html>
       <section class="card">
         <div class="card-head">
           <h2>Chat Guardrails</h2>
-          <span class="hint">POST /v1/chat/completions</span>
+          <select id="model" style="width:auto;padding:4px 8px;font-size:12px">
+            <option value="mock/vulnerable-llm">mock/vulnerable-llm</option>
+            <option value="openai/gpt-oss-20b">openai/gpt-oss-20b</option>
+            <option value="openai/gpt-oss-120b">openai/gpt-oss-120b</option>
+            <option value="qwen/qwen3.8-27b">qwen/qwen3.8-27b</option>
+            <option value="openrouter/openai/gpt-4o-mini">openrouter/openai/gpt-4o-mini</option>
+          </select>
         </div>
         <textarea id="prompt" placeholder="Enter a prompt or pick a preset..."></textarea>
         <div class="row">
@@ -329,7 +335,7 @@ async function sendChat() {
   const r = await fetch("/v1/chat/completions", {
     method: "POST",
     headers: headers(),
-    body: JSON.stringify({ model: "mock/vulnerable-llm", content: el("prompt").value })
+    body: JSON.stringify({ model: el("model").value, content: el("prompt").value })
   });
   showResult("chatOut", r.status, await r.json());
   loadAudit();

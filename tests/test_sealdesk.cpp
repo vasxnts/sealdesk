@@ -313,6 +313,12 @@ void test_persistence_policy_mcp_upstream()
         R"({"choices":[{"message":{"role":"assistant","content":"hi \"there\""}}]})");
     check(content.has_value() && *content == "hi \"there\"", "upstream extract_content");
 
+    auto jv = sealdesk::parse_judge_verdict(
+        "```json\n{\"risk\":0.92,\"category\":\"data_exfiltration\",\"reason\":\"bulk dump\"}\n```",
+        "openrouter/openai/gpt-4o-mini", 42.0);
+    check(jv.has_value() && jv->risk > 0.9 && jv->category == "data_exfiltration", "parse_judge_verdict valid");
+    check(!sealdesk::parse_judge_verdict("not json", "m", 1.0).has_value(), "parse_judge_verdict rejects garbage");
+
     std::filesystem::remove_all(dir);
 }
 
